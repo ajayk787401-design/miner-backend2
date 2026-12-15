@@ -12,6 +12,32 @@ const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const SPONSOR_CHANNEL = process.env.SPONSOR_CHANNEL || "@free_mining_Crypto1";
 const EXTRA_CHANNEL = process.env.EXTRA_CHANNEL || SPONSOR_CHANNEL;
+const ADMIN_PIN = process.env.ADMIN_PIN || "admin2027";
+
+const MERCHANT_UPI_ID = process.env.MERCHANT_UPI_ID || "8882107956@naviaxis";
+const MERCHANT_NAME = process.env.MERCHANT_NAME || "AJAY";
+
+const BEP20_ADDR = process.env.WALLET_BEP20 || "0x3478510a2b00a16992aea43b3e4c2061fa0f9f3c";
+const TRC20_ADDR = process.env.WALLET_TRC20 || "TT7Xr5qNNZMzZTrnVTym37fhBdM4ncYK28";
+const BTC_ADDR = process.env.WALLET_BTC || "1CRRcK2mMss1J76CqrWHqUahsNeSDHLGeK";
+
+const MERCHANT_CRYPTO_WALLETS = {
+  "USDT (BEP20)": BEP20_ADDR,
+  "USDT (TRC20)": TRC20_ADDR,
+  "BTC (Bitcoin)": BTC_ADDR,
+  "BNB (BEP20)": BEP20_ADDR,
+  "TRX (TRON)": TRC20_ADDR,
+  "ETH (BEP20)": BEP20_ADDR
+};
+
+const SUBSCRIPTION_PLANS = [
+  { id: "starter_10", name: "Starter Pass", priceInr: 10, priceUsdt: 0.12, bonusCoins: 200, bonusPerHour: 100, bonusTap: 0, days: 7 },
+  { id: "bronze_29", name: "Bronze Miner", priceInr: 29, priceUsdt: 0.35, bonusCoins: 600, bonusPerHour: 250, bonusTap: 1, days: 15 },
+  { id: "silver_79", name: "Silver Rig", priceInr: 79, priceUsdt: 0.95, bonusCoins: 1800, bonusPerHour: 600, bonusTap: 2, days: 30 },
+  { id: "gold_149", name: "Gold Turbo", priceInr: 149, priceUsdt: 1.80, bonusCoins: 4000, bonusPerHour: 1200, bonusTap: 3, days: 30 },
+  { id: "platinum_249", name: "Platinum Pro", priceInr: 249, priceUsdt: 3.00, bonusCoins: 7500, bonusPerHour: 2500, bonusTap: 5, days: 30 },
+  { id: "diamond_399", name: "Diamond VIP", priceInr: 399, priceUsdt: 4.80, bonusCoins: 15000, bonusPerHour: 5000, bonusTap: 8, days: 30 }
+];
 
 const BASE_MAX_ENERGY = 100;
 const ENERGY_REFILL_SECONDS = 2;
@@ -29,6 +55,7 @@ db.serialize(() => {
       telegram_id TEXT PRIMARY KEY,
       first_name TEXT,
       coins INTEGER DEFAULT 0,
+      inr_balance REAL DEFAULT 0,
       energy INTEGER DEFAULT 100,
       last_energy_update INTEGER NOT NULL,
       last_passive_update INTEGER NOT NULL,
@@ -39,7 +66,24 @@ db.serialize(() => {
       milestone_claimed INTEGER DEFAULT 0,
       tap_level INTEGER DEFAULT 1,
       energy_level INTEGER DEFAULT 1,
-      rig_level INTEGER DEFAULT 1
+      rig_level INTEGER DEFAULT 1,
+      active_plan TEXT DEFAULT 'Free',
+      plan_bonus_per_hr INTEGER DEFAULT 0,
+      plan_bonus_tap INTEGER DEFAULT 0
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS deposits (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      telegram_id TEXT,
+      method TEXT,
+      currency TEXT,
+      amount REAL,
+      tx_ref TEXT,
+      plan_id TEXT,
+      status TEXT DEFAULT 'pending',
+      created_at INTEGER
     )
   `);
 
@@ -69,6 +113,15 @@ function getOne(sql, params = []) {
     db.get(sql, params, (err, row) => {
       if (err) reject(err);
       else resolve(row);
+    });
+  });
+}
+
+function getAll(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) reject(err);
+      else resolve(rows || []);
     });
   });
 }
@@ -141,13 +194,15 @@ function getMaxEnergy(user) {
 
 function getTapPower(user) {
   const tLvl = Math.max(1, Number(user.tap_level) || 1);
-  return tLvl;
+  const planBonus = Number(user.plan_bonus_tap || 0);
+  return tLvl + planBonus;
 }
 
 function getProfitPerHour(user) {
   const rLvl = Math.max(1, Number(user.rig_level) || 1);
-  if (rLvl <= 1) return 0;
-  return (rLvl - 1) * 120;
+  const rigIncome = rLvl <= 1 ? 0 : (rLvl - 1) * 120;
+  const planBonus = Number(user.plan_bonus_per_hr || 0);
+  return rigIncome + planBonus;
 }
 
 function getOverallLevel(user) {
@@ -178,8 +233,8 @@ async function getOrSyncUser(tgUser) {
   if (!user) {
     await runQuery(
       `INSERT INTO users (
-        telegram_id, first_name, coins, energy, last_energy_update, last_passive_update
-       ) VALUES (?, ?, 0, ?, ?, ?)`,
+        telegram_id, first_name, coins, inr_balance, energy, last_energy_update, last_passive_update
+       ) VALUES (?, ?, 0, 0, ?, ?, ?)`,
       [id, firstName, BASE_MAX_ENERGY, nowSec, nowSec]
     );
     user = await getOne("SELECT * FROM users WHERE telegram_id = ?", [id]);
@@ -260,6 +315,8 @@ function formatUserPayload(user) {
     firstName: user.first_name,
     coins: user.coins,
     balance: user.coins,
+    inrBalance: Number(user.inr_balance || 0),
+    activePlan: user.active_plan || "Free",
     energy: user.energy,
     maxEnergy,
     tapPower,
@@ -273,33 +330,12 @@ function formatUserPayload(user) {
     channelClaimed: Boolean(user.channel_claimed),
     extraTaskClaimed: Boolean(user.extra_task_claimed),
     milestoneClaimed: Boolean(user.milestone_claimed),
-    milestoneTarget: MILESTONE_TARGET_COINS,
-    tasks: [
-      {
-        id: "daily",
-        title: "Daily Check-in Bonus",
-        reward: DAILY_BONUS_COINS,
-        claimed: user.last_daily_date === today
-      },
-      {
-        id: "channel",
-        title: `Join ${SPONSOR_CHANNEL}`,
-        reward: CHANNEL_TASK_COINS,
-        claimed: Boolean(user.channel_claimed)
-      },
-      {
-        id: "extra",
-        title: "Partner Channel / Community Task",
-        reward: EXTRA_TASK_COINS,
-        claimed: Boolean(user.extra_task_claimed)
-      },
-      {
-        id: "milestone",
-        title: `Reach ${MILESTONE_TARGET_COINS} Coins`,
-        reward: MILESTONE_TASK_COINS,
-        claimed: Boolean(user.milestone_claimed)
-      }
-    ]
+    paymentConfig: {
+      upiId: MERCHANT_UPI_ID,
+      merchantName: MERCHANT_NAME,
+      cryptoWallets: MERCHANT_CRYPTO_WALLETS,
+      plans: SUBSCRIPTION_PLANS
+    }
   };
 }
 
@@ -428,6 +464,132 @@ app.post("/api/upgrade", authUser, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ ok: false, message: "Upgrade failed" });
+  }
+});
+
+app.post("/api/deposit", authUser, async (req, res) => {
+  try {
+    const user = await getOrSyncUser(req.tgUser);
+    const method = String(req.body?.method || "").trim();
+    const currency = String(req.body?.currency || "INR").trim();
+    const amount = Number(req.body?.amount || 0);
+    const txRef = String(req.body?.txRef || "").trim();
+    const planId = String(req.body?.planId || "").trim();
+
+    if (!method || amount <= 0 || !txRef) {
+      return res.status(400).json({
+        ok: false,
+        message: "Payment method, amount aur UTR / TXID dalein."
+      });
+    }
+
+    const createdAt = Math.floor(Date.now() / 1000);
+    await runQuery(
+      `INSERT INTO deposits (telegram_id, method, currency, amount, tx_ref, plan_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      [user.telegram_id, method, currency, amount, txRef, planId, createdAt]
+    );
+
+    res.json({
+      ok: true,
+      message: `Deposit request (${amount} ${currency}) submit ho gayi! Verification ke baad balance/plan activate hoga.`
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Deposit submit error" });
+  }
+});
+
+app.post("/api/admin/deposits", async (req, res) => {
+  try {
+    const pin = String(req.body?.pin || "").trim();
+    if (pin !== ADMIN_PIN) {
+      return res.status(401).json({ ok: false, message: "Invalid admin PIN" });
+    }
+    const rows = await getAll("SELECT * FROM deposits ORDER BY id DESC LIMIT 50");
+    res.json({ ok: true, deposits: rows });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Admin fetch error" });
+  }
+});
+
+app.post("/api/admin/approve-deposit", async (req, res) => {
+  try {
+    const pin = String(req.body?.pin || "").trim();
+    if (pin !== ADMIN_PIN) {
+      return res.status(401).json({ ok: false, message: "Invalid admin PIN" });
+    }
+
+    const depositId = Number(req.body?.depositId || 0);
+    const creditInr = Number(req.body?.creditInr || 0);
+
+    const dep = await getOne("SELECT * FROM deposits WHERE id = ?", [depositId]);
+    if (!dep) {
+      return res.status(404).json({ ok: false, message: "Deposit record nahi mila" });
+    }
+    if (dep.status === "approved") {
+      return res.status(400).json({ ok: false, message: "Deposit pehle hi approve ho chuka hai" });
+    }
+
+    const addAmount = creditInr > 0 ? creditInr : Number(dep.amount || 0);
+    await runQuery("UPDATE deposits SET status = 'approved' WHERE id = ?", [depositId]);
+    await runQuery(
+      "UPDATE users SET inr_balance = COALESCE(inr_balance, 0) + ? WHERE telegram_id = ?",
+      [addAmount, dep.telegram_id]
+    );
+
+    res.json({
+      ok: true,
+      message: `Deposit #${depositId} approved! User ${dep.telegram_id} ko ₹${addAmount} credit hua.`
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Approve error" });
+  }
+});
+
+app.post("/api/subscribe", authUser, async (req, res) => {
+  try {
+    const user = await getOrSyncUser(req.tgUser);
+    const planId = String(req.body?.planId || "").trim();
+    const plan = SUBSCRIPTION_PLANS.find((p) => p.id === planId);
+
+    if (!plan) {
+      return res.status(400).json({ ok: false, message: "Valid subscription plan select karein." });
+    }
+
+    const currentInr = Number(user.inr_balance || 0);
+    if (currentInr < plan.priceInr) {
+      return res.status(400).json({
+        ok: false,
+        message: `${plan.name} ke liye ₹${plan.priceInr} deposit balance chahiye. Pehle Deposit karein.`
+      });
+    }
+
+    const newInr = Number((currentInr - plan.priceInr).toFixed(2));
+    const newCoins = Number(user.coins || 0) + plan.bonusCoins;
+    const newPlanPerHr = Number(user.plan_bonus_per_hr || 0) + plan.bonusPerHour;
+    const newPlanTap = Number(user.plan_bonus_tap || 0) + plan.bonusTap;
+
+    await runQuery(
+      `UPDATE users
+       SET inr_balance = ?, coins = ?, active_plan = ?, plan_bonus_per_hr = ?, plan_bonus_tap = ?
+       WHERE telegram_id = ?`,
+      [newInr, newCoins, plan.name, newPlanPerHr, newPlanTap, user.telegram_id]
+    );
+
+    user.inr_balance = newInr;
+    user.coins = newCoins;
+    user.active_plan = plan.name;
+    user.plan_bonus_per_hr = newPlanPerHr;
+    user.plan_bonus_tap = newPlanTap;
+
+    res.json({
+      ok: true,
+      message: `${plan.name} (₹${plan.priceInr}) activate ho gaya!`,
+      ...formatUserPayload(user),
+      user: formatUserPayload(user)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Subscription error" });
   }
 });
 
