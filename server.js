@@ -9,7 +9,7 @@ app.use(express.json());
 const ADMIN_PIN = process.env.ADMIN_PIN || "admin2027";
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const UPI_ID = "80001234@nyes";
-const UPI_NAME = "Crypto2027 Mining";
+const UPI_NAME = "Crypto2027 Gaming";
 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
 const MIN_DEPOSIT_INR = 100;
@@ -19,7 +19,6 @@ const MAX_WITHDRAW_INR = 50000;
 const WITHDRAW_FEE_RATE = 0.03; // 3%
 const BET_FEE_RATE = 0.02; // 2%
 
-// Value of 1 unit of each currency/coin in INR
 const ASSET_INR_RATE = {
   INR: 1,
   GAME: 1,
@@ -28,7 +27,6 @@ const ASSET_INR_RATE = {
   ETH: 240000,
   SOL: 14000
 };
-
 const ASSETS = Object.keys(ASSET_INR_RATE);
 
 const users = new Map();
@@ -57,8 +55,7 @@ function convertValue(amount, fromAsset, toAsset) {
   const fromRate = ASSET_INR_RATE[fromAsset];
   const toRate = ASSET_INR_RATE[toAsset];
   if (!fromRate || !toRate) return null;
-  const inrVal = Number(amount) * fromRate;
-  return roundAsset(toAsset, inrVal / toRate);
+  return roundAsset(toAsset, (Number(amount) * fromRate) / toRate);
 }
 
 function calcLevel(u) {
@@ -94,14 +91,9 @@ function getOrCreateUser(id, username = "Miner", refBy = null) {
       telegram_id: uid,
       username,
       mining_coins: 100,
-      balances: {
-        INR: 0,
-        USDT: 0,
-        GAME: 0,
-        BTC: 0,
-        ETH: 0,
-        SOL: 0
-      },
+      balances: { INR: 0, USDT: 0, GAME: 0, BTC: 0, ETH: 0, SOL: 0 },
+      safe_inr: 0,
+      exp: 0,
       energy: 100,
       max_energy: 100,
       level: 1,
@@ -115,7 +107,6 @@ function getOrCreateUser(id, username = "Miner", refBy = null) {
       mining_active: true,
       mining_end_at: now + TWELVE_HOURS_MS,
       daily_claimed_date: null,
-      claimed_tasks: {},
       ads_watched: 0,
       last_sync: now
     };
@@ -205,12 +196,12 @@ app.post("/api/convert-mining", (req, res) => {
 
   res.json({
     ok: true,
-    message: `${neededMining} Mining Coins convert ho gaye: +${count} ${dest} (Withdrawable)!`,
+    message: `${neededMining} Mining Coins convert ho gaye: +${count} ${dest}!`,
     user
   });
 });
 
-// Exchange any currency/coin into any other currency/coin (INR, USDT, GAME, BTC, ETH, SOL)
+// All-to-all exchange across INR, USDT, GAME, BTC, ETH, SOL
 app.post("/api/swap", (req, res) => {
   const { telegram_id, username, fromAsset, toAsset, amount } = req.body || {};
   const user = getOrCreateUser(telegram_id, username);
@@ -218,11 +209,8 @@ app.post("/api/swap", (req, res) => {
   const to = String(toAsset || "").toUpperCase();
   const amt = Number(amount || 0);
 
-  if (!ASSETS.includes(from) || !ASSETS.includes(to)) {
-    return res.json({ ok: false, message: "Invalid currency/coin pair.", user });
-  }
-  if (from === to) {
-    return res.json({ ok: false, message: "From aur To currency alag-alag chunein.", user });
+  if (!ASSETS.includes(from) || !ASSETS.includes(to) || from === to) {
+    return res.json({ ok: false, message: "Valid aur alag-alag From/To coin chunein.", user });
   }
   if (amt <= 0 || user.balances[from] < amt) {
     return res.json({ ok: false, message: `${from} balance kam hai.`, user });
@@ -230,31 +218,29 @@ app.post("/api/swap", (req, res) => {
 
   const received = convertValue(amt, from, to);
   if (!received || received <= 0) {
-    return res.json({ ok: false, message: "Exchange amount bahut chhota hai.", user });
+    return res.json({ ok: false, message: "Amount bahut chhota hai.", user });
   }
 
   user.balances[from] = roundAsset(from, user.balances[from] - amt);
   user.balances[to] = roundAsset(to, user.balances[to] + received);
 
-  res.json({
-    ok: true,
-    message: `Exchanged ${amt} ${from} → ${received} ${to}!`,
-    user
-  });
+  res.json({ ok: true, message: `Exchanged ${amt} ${from} → ${received} ${to}!`, user });
 });
 
-// Head-to-head bet with ANY coin/currency (INR, USDT, GAME, BTC, ETH, SOL) + 2% equal owner commission
+// Head-to-head bet with ANY coin + 2% owner commission
 app.post("/api/bet/create", (req, res) => {
   const { telegram_id, username, asset, stake } = req.body || {};
   const user = getOrCreateUser(telegram_id, username);
   const coin = String(asset || "GAME").toUpperCase();
   const amt = Number(stake || 0);
 
-  if (!ASSETS.includes(coin)) return res.json({ ok: false, message: "Invalid coin/currency.", user });
-  if (amt <= 0) return res.json({ ok: false, message: "Valid bet amount dalein.", user });
-  if (user.balances[coin] < amt) return res.json({ ok: false, message: `${coin} balance kam hai.`, user });
+  if (!ASSETS.includes(coin) || amt <= 0 || user.balances[coin] < amt) {
+    return res.json({ ok: false, message: `Valid amount aur ${coin} balance zaroori hai.`, user });
+  }
 
   user.balances[coin] = roundAsset(coin, user.balances[coin] - amt);
+  user.exp += Math.floor(amt * ASSET_INR_RATE[coin]);
+
   const bet = {
     id: betSeq++,
     creator_id: String(telegram_id),
@@ -285,19 +271,17 @@ app.post("/api/bet/join", (req, res) => {
   }
 
   challenger.balances[coin] = roundAsset(coin, challenger.balances[coin] - bet.stake);
-  const creator = getOrCreateUser(bet.creator_id, bet.creator_name);
+  challenger.exp += Math.floor(bet.stake * ASSET_INR_RATE[coin]);
 
-  // Equal 2% commission from both sides (total pot * 2%)
+  const creator = getOrCreateUser(bet.creator_id, bet.creator_name);
   const totalPot = roundAsset(coin, bet.stake * 2);
-  const feeAmt = roundAsset(coin, totalPot * BET_FEE_RATE);
+  const feeAmt = roundAsset(coin, totalPot * BET_FEE_RATE); // 2% owner fee
   const netWinAmt = roundAsset(coin, totalPot - feeAmt);
 
   ownerCommissionByAsset[coin] = roundAsset(coin, ownerCommissionByAsset[coin] + feeAmt);
 
   const challengerWins = Math.random() < 0.5;
   const winner = challengerWins ? challenger : creator;
-  const loser = challengerWins ? creator : challenger;
-
   winner.balances[coin] = roundAsset(coin, winner.balances[coin] + netWinAmt);
 
   openBets.splice(idx, 1);
@@ -309,7 +293,6 @@ app.post("/api/bet/join", (req, res) => {
     feeAmt,
     winner_id: winner.telegram_id,
     winner_name: winner.username,
-    loser_id: loser.telegram_id,
     settledAt: new Date().toISOString()
   });
 
@@ -322,43 +305,93 @@ app.post("/api/bet/join", (req, res) => {
   });
 });
 
-// Stock/Crypto market style game using ANY coin/currency (UP / DOWN)
-app.post("/api/trade-game", (req, res) => {
-  const { telegram_id, username, asset, direction, stake } = req.body || {};
+// Unified round / crash / mines / chicken / market game settlement
+app.post("/api/round-play", (req, res) => {
+  const { telegram_id, username, gameType, asset, stake, pick, wonClient, multiplierClient } = req.body || {};
   const user = getOrCreateUser(telegram_id, username);
   const coin = String(asset || "GAME").toUpperCase();
   const amt = Number(stake || 0);
-  const dir = direction === "DOWN" ? "DOWN" : "UP";
 
-  if (!ASSETS.includes(coin)) return res.json({ ok: false, message: "Invalid coin/currency.", user });
-  if (amt <= 0) return res.json({ ok: false, message: "Valid trade amount dalein.", user });
-  if (user.balances[coin] < amt) return res.json({ ok: false, message: `${coin} balance kam hai.`, user });
+  if (!ASSETS.includes(coin) || amt <= 0 || user.balances[coin] < amt) {
+    return res.json({ ok: false, message: `Insufficient ${coin} balance ya invalid stake.`, user });
+  }
 
   user.balances[coin] = roundAsset(coin, user.balances[coin] - amt);
+  user.exp += Math.floor(amt * ASSET_INR_RATE[coin]);
 
-  const pctMove = (Math.random() * 8 - 4) / 100;
-  const prevPrice = marketPrice;
-  marketPrice = Math.max(10, Number((marketPrice * (1 + pctMove)).toFixed(2)));
-  const actualDir = marketPrice >= prevPrice ? "UP" : "DOWN";
-  const won = dir === actualDir;
+  let won = false;
+  let mult = 1;
+  let detail = "";
+
+  if (gameType === "wingo") {
+    const winningNum = Math.floor(Math.random() * 10);
+    const size = winningNum >= 5 ? "big" : "small";
+    const color = winningNum === 0 ? "purple+red" : winningNum === 5 ? "purple+green" : winningNum % 2 === 1 ? "green" : "red";
+    const p = String(pick || "").toLowerCase();
+
+    if (p === String(winningNum)) { won = true; mult = 9; }
+    else if (p === "purple") { won = winningNum === 0 || winningNum === 5; mult = 4.5; }
+    else if (p === "green" || p === "red") { won = color.includes(p); mult = 1.95; }
+    else if (p === "big" || p === "small") { won = size === p; mult = 1.95; }
+
+    detail = `Result: ${winningNum} (${size.toUpperCase()}, ${color})`;
+  } else if (gameType === "trade") {
+    const pctMove = (Math.random() * 8 - 4) / 100;
+    const prev = marketPrice;
+    marketPrice = Math.max(10, Number((marketPrice * (1 + pctMove)).toFixed(2)));
+    const dir = marketPrice >= prev ? "UP" : "DOWN";
+    won = String(pick || "UP").toUpperCase() === dir;
+    mult = 1.9;
+    detail = `Market ${dir} (${prev} → ${marketPrice})`;
+  } else {
+    // Aviator / Mines / Chicken cashout or spin
+    won = Boolean(wonClient);
+    mult = Math.max(0, Math.min(20, Number(multiplierClient || 1.5)));
+    detail = won ? `Cashout @ ${mult}x` : `Round ended`;
+  }
 
   if (won) {
-    const payout = roundAsset(coin, amt * 1.9);
+    const payout = roundAsset(coin, amt * mult);
     user.balances[coin] = roundAsset(coin, user.balances[coin] + payout);
     res.json({
       ok: true,
-      message: `Market ${actualDir} (${prevPrice} → ${marketPrice})! Aap jeete +${payout} ${coin}!`,
+      won: true,
+      payout,
+      message: `${detail} • Jeet gaye +${payout} ${coin}!`,
       user,
       marketPrice
     });
   } else {
     res.json({
       ok: true,
-      message: `Market ${actualDir} (${prevPrice} → ${marketPrice}). Is trade mein ${amt} ${coin} gaye.`,
+      won: false,
+      payout: 0,
+      message: `${detail} • ${amt} ${coin} lose hua.`,
       user,
       marketPrice
     });
   }
+});
+
+// Safe vault transfer (INR <-> Safe)
+app.post("/api/safe", (req, res) => {
+  const { telegram_id, username, action, amountInr } = req.body || {};
+  const user = getOrCreateUser(telegram_id, username);
+  const amt = Number(amountInr || 0);
+  if (amt <= 0) return res.json({ ok: false, message: "Valid ₹ amount dalein.", user });
+
+  if (action === "in") {
+    if (user.balances.INR < amt) return res.json({ ok: false, message: "INR balance kam hai.", user });
+    user.balances.INR = roundAsset("INR", user.balances.INR - amt);
+    user.safe_inr = roundAsset("INR", user.safe_inr + amt);
+    return res.json({ ok: true, message: `₹${amt} Safe mein transfer ho gaya.`, user });
+  } else if (action === "out") {
+    if (user.safe_inr < amt) return res.json({ ok: false, message: "Safe balance kam hai.", user });
+    user.safe_inr = roundAsset("INR", user.safe_inr - amt);
+    user.balances.INR = roundAsset("INR", user.balances.INR + amt);
+    return res.json({ ok: true, message: `₹${amt} Safe se wallet mein aa gaya.`, user });
+  }
+  res.json({ ok: false, message: "Invalid safe action.", user });
 });
 
 app.post("/api/claim-daily", (req, res) => {
@@ -408,19 +441,6 @@ app.post("/api/upgrade", (req, res) => {
     user.mining_coins -= cost;
     user.rig_lv += 1;
     user.profit_per_hour += 15;
-  } else if (upgradeType === "multitap") {
-    const cost = 200 * user.tap_lv;
-    if (user.mining_coins < cost) return res.json({ ok: false, message: `Mining coins kam hain (${cost} chahiye)`, user });
-    user.mining_coins -= cost;
-    user.tap_lv += 1;
-    user.tap_power += 1;
-  } else if (upgradeType === "energy") {
-    const cost = 200 * user.energy_lv;
-    if (user.mining_coins < cost) return res.json({ ok: false, message: `Mining coins kam hain (${cost} chahiye)`, user });
-    user.mining_coins -= cost;
-    user.energy_lv += 1;
-    user.max_energy += 50;
-    user.energy = user.max_energy;
   } else if (upgradeType === "level") {
     const cost = 600 * user.level;
     if (user.mining_coins < cost) return res.json({ ok: false, message: `Level up ke liye ${cost} mining coins chahiye`, user });
@@ -436,7 +456,7 @@ app.post("/api/upgrade", (req, res) => {
   res.json({ ok: true, message: `Upgrade successful! Ab Level ${user.level}`, user });
 });
 
-// Deposit ₹100 - ₹50,000 -> credits 1:1 GAME coins (or chosen asset) on admin approval
+// Deposit ₹100 - ₹50,000
 app.post("/api/create-deposit-order", (req, res) => {
   const { telegram_id, username, amountInr, creditAsset } = req.body || {};
   const amt = Number(amountInr || 0);
@@ -445,10 +465,7 @@ app.post("/api/create-deposit-order", (req, res) => {
     : "GAME";
 
   if (amt < MIN_DEPOSIT_INR || amt > MAX_DEPOSIT_INR) {
-    return res.json({
-      ok: false,
-      message: `Deposit amount ₹${MIN_DEPOSIT_INR} se ₹${MAX_DEPOSIT_INR} ke beech hona chahiye.`
-    });
+    return res.json({ ok: false, message: `Deposit amount ₹${MIN_DEPOSIT_INR} se ₹${MAX_DEPOSIT_INR} ke beech hona chahiye.` });
   }
 
   getOrCreateUser(telegram_id, username);
@@ -479,9 +496,7 @@ app.post("/api/create-deposit-order", (req, res) => {
 app.get("/api/payment/:orderId", (req, res) => {
   const order = paymentOrders.get(req.params.orderId);
   if (!order) return res.status(404).json({ ok: false, message: "Payment session nahi mila" });
-  if (order.status === "pending" && Date.now() > order.expiresAt) {
-    order.status = "expired";
-  }
+  if (order.status === "pending" && Date.now() > order.expiresAt) order.status = "expired";
   const remainingSec = Math.max(0, Math.floor((order.expiresAt - Date.now()) / 1000));
   res.json({ ok: true, order, remainingSec });
 });
@@ -489,24 +504,17 @@ app.get("/api/payment/:orderId", (req, res) => {
 app.post("/api/payment/:orderId/submit", (req, res) => {
   const order = paymentOrders.get(req.params.orderId);
   if (!order) return res.status(404).json({ ok: false, message: "Payment session nahi mila" });
-
   if (Date.now() > order.expiresAt && order.status === "pending") {
     order.status = "expired";
-    return res.json({ ok: false, message: "5 minute ka time khatam ho gaya! Dobara payment link banayein.", order });
+    return res.json({ ok: false, message: "5 minute ka time khatam ho gaya!", order });
   }
-
   const txRef = String((req.body && req.body.txRef) || "").trim();
-  if (!txRef) return res.json({ ok: false, message: "UTR / Transaction ID / Hash zaroori hai." });
+  if (!txRef) return res.json({ ok: false, message: "UTR / Transaction ID zaroori hai." });
 
   order.txRef = txRef;
   order.status = "submitted";
   order.submittedAt = Date.now();
-
-  res.json({
-    ok: true,
-    message: "Payment proof submit ho gaya! Browser mein payment record ho chuka hai.",
-    order
-  });
+  res.json({ ok: true, message: "Payment proof submit ho gaya!", order });
 });
 
 app.post("/api/admin/payments", (req, res) => {
@@ -523,12 +531,7 @@ app.post("/api/admin/payments", (req, res) => {
     payments: list,
     withdrawals,
     betHistory: betHistory.slice(0, 30),
-    stats: {
-      totalAdsWatched: adLogs.length,
-      adRevenueTotalInr,
-      ownerCommissionByAsset,
-      withdrawFeeTotalInr
-    }
+    stats: { totalAdsWatched: adLogs.length, adRevenueTotalInr, ownerCommissionByAsset, withdrawFeeTotalInr }
   });
 });
 
@@ -543,19 +546,15 @@ app.post("/api/admin/approve-payment", (req, res) => {
   order.status = "approved";
   order.approvedAt = Date.now();
   const user = getOrCreateUser(order.telegram_id, order.username);
-
   const coin = order.creditAsset || "GAME";
   const credited = Number(order.coinsToCredit || order.amountInr || 0);
   user.balances[coin] = roundAsset(coin, user.balances[coin] + credited);
   user.level = calcLevel(user);
 
-  res.json({
-    ok: true,
-    message: `Order ${order.orderId} approved! +${credited} ${coin} credit ho gaye.`
-  });
+  res.json({ ok: true, message: `Order ${order.orderId} approved! +${credited} ${coin} credit ho gaye.` });
 });
 
-// Withdraw ANY asset (INR, USDT, GAME, BTC, ETH, SOL) — ₹110 to ₹50,000 INR equivalent, >= 1 invite, 3% fee
+// Withdraw ANY asset (₹110–₹50,000 eq., >= 1 invite, 3% fee)
 app.post("/api/withdraw", (req, res) => {
   const { telegram_id, username, asset, payoutMethod, accountDetails, amount } = req.body || {};
   const user = getOrCreateUser(telegram_id, username);
@@ -563,30 +562,21 @@ app.post("/api/withdraw", (req, res) => {
   const amt = Number(amount || 0);
 
   if (user.invites < 1) {
-    return res.json({
-      ok: false,
-      message: "Withdrawal lene ke liye kam se kam 1 friend ko invite karna zaroori hai!",
-      user
-    });
+    return res.json({ ok: false, message: "Withdrawal ke liye kam se kam 1 friend invite zaroori hai!", user });
   }
   if (!ASSETS.includes(coin) || amt <= 0) {
-    return res.json({ ok: false, message: "Valid coin/currency aur amount dalein.", user });
+    return res.json({ ok: false, message: "Valid coin aur amount dalein.", user });
   }
-
   const inrEquivalent = amt * ASSET_INR_RATE[coin];
   if (inrEquivalent < MIN_WITHDRAW_INR || inrEquivalent > MAX_WITHDRAW_INR) {
     return res.json({
       ok: false,
-      message: `Withdrawal value ₹${MIN_WITHDRAW_INR} se ₹${MAX_WITHDRAW_INR} ke beech honi chahiye (Current: ₹${inrEquivalent.toFixed(2)}).`,
+      message: `Withdrawal ₹${MIN_WITHDRAW_INR} se ₹${MAX_WITHDRAW_INR} ke beech hona chahiye (Eq: ₹${inrEquivalent.toFixed(2)}).`,
       user
     });
   }
-  if (!accountDetails) {
-    return res.json({ ok: false, message: "Bank / UPI / Crypto Wallet address zaroori hai.", user });
-  }
-  if (user.balances[coin] < amt) {
-    return res.json({ ok: false, message: `${coin} balance kam hai (Available: ${user.balances[coin]}).`, user });
-  }
+  if (!accountDetails) return res.json({ ok: false, message: "Account / Wallet address zaroori hai.", user });
+  if (user.balances[coin] < amt) return res.json({ ok: false, message: `${coin} balance kam hai.`, user });
 
   const feeAmt = roundAsset(coin, amt * WITHDRAW_FEE_RATE);
   const netPayoutAmt = roundAsset(coin, amt - feeAmt);
@@ -612,7 +602,7 @@ app.post("/api/withdraw", (req, res) => {
 
   res.json({
     ok: true,
-    message: `Withdrawal #${wd.id} (${amt} ${coin}, 3% fee = ${feeAmt} ${coin}, Net = ${netPayoutAmt} ${coin}) submit ho gaya!`,
+    message: `Withdrawal #${wd.id} (${amt} ${coin}, 3% fee = ${feeAmt}, Net = ${netPayoutAmt}) submit ho gaya!`,
     user
   });
 });
@@ -635,10 +625,8 @@ app.post("/telegram-webhook", async (req, res) => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: chatId,
-          text: "Welcome to Crypto2027! Multi-coin games, swap, mining aur withdrawal open karein:",
-          reply_markup: {
-            inline_keyboard: [[{ text: "Open Mini App", web_app: { url: webAppUrl } }]]
-          }
+          text: "Welcome! Sabhi mini-games, mining, swap aur deposit/withdraw ab live hain:",
+          reply_markup: { inline_keyboard: [[{ text: "Play Mini App", web_app: { url: webAppUrl } }]] }
         })
       });
     }
