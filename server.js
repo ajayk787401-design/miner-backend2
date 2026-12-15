@@ -11,11 +11,15 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const SPONSOR_CHANNEL = process.env.SPONSOR_CHANNEL || "@free_mining_Crypto1";
+const EXTRA_CHANNEL = process.env.EXTRA_CHANNEL || SPONSOR_CHANNEL;
 
-const MAX_ENERGY = 100;
+const BASE_MAX_ENERGY = 100;
 const ENERGY_REFILL_SECONDS = 2;
 const DAILY_BONUS_COINS = 200;
 const CHANNEL_TASK_COINS = 150;
+const EXTRA_TASK_COINS = 250;
+const MILESTONE_TASK_COINS = 300;
+const MILESTONE_TARGET_COINS = 500;
 
 const db = new sqlite3.Database("./miner.db");
 
@@ -27,9 +31,15 @@ db.serialize(() => {
       coins INTEGER DEFAULT 0,
       energy INTEGER DEFAULT 100,
       last_energy_update INTEGER NOT NULL,
+      last_passive_update INTEGER NOT NULL,
       last_tap_at INTEGER DEFAULT 0,
       last_daily_date TEXT DEFAULT '',
-      channel_claimed INTEGER DEFAULT 0
+      channel_claimed INTEGER DEFAULT 0,
+      extra_task_claimed INTEGER DEFAULT 0,
+      milestone_claimed INTEGER DEFAULT 0,
+      tap_level INTEGER DEFAULT 1,
+      energy_level INTEGER DEFAULT 1,
+      rig_level INTEGER DEFAULT 1
     )
   `);
 
@@ -124,6 +134,41 @@ async function resolveUserFromReq(req) {
   return null;
 }
 
+function getMaxEnergy(user) {
+  const eLvl = Math.max(1, Number(user.energy_level) || 1);
+  return BASE_MAX_ENERGY + (eLvl - 1) * 50;
+}
+
+function getTapPower(user) {
+  const tLvl = Math.max(1, Number(user.tap_level) || 1);
+  return tLvl;
+}
+
+function getProfitPerHour(user) {
+  const rLvl = Math.max(1, Number(user.rig_level) || 1);
+  if (rLvl <= 1) return 0;
+  return (rLvl - 1) * 120;
+}
+
+function getOverallLevel(user) {
+  const tLvl = Math.max(1, Number(user.tap_level) || 1);
+  const eLvl = Math.max(1, Number(user.energy_level) || 1);
+  const rLvl = Math.max(1, Number(user.rig_level) || 1);
+  return Math.max(1, Math.floor((tLvl + eLvl + rLvl) / 3));
+}
+
+function getUpgradeCosts(user) {
+  const tLvl = Math.max(1, Number(user.tap_level) || 1);
+  const eLvl = Math.max(1, Number(user.energy_level) || 1);
+  const rLvl = Math.max(1, Number(user.rig_level) || 1);
+
+  return {
+    tapCost: tLvl * 150,
+    energyCost: eLvl * 150,
+    rigCost: rLvl * 200
+  };
+}
+
 async function getOrSyncUser(tgUser) {
   const nowSec = Math.floor(Date.now() / 1000);
   const id = String(tgUser.id);
@@ -132,34 +177,63 @@ async function getOrSyncUser(tgUser) {
   let user = await getOne("SELECT * FROM users WHERE telegram_id = ?", [id]);
   if (!user) {
     await runQuery(
-      `INSERT INTO users (telegram_id, first_name, coins, energy, last_energy_update)
-       VALUES (?, ?, 0, ?, ?)`,
-      [id, firstName, MAX_ENERGY, nowSec]
+      `INSERT INTO users (
+        telegram_id, first_name, coins, energy, last_energy_update, last_passive_update
+       ) VALUES (?, ?, 0, ?, ?, ?)`,
+      [id, firstName, BASE_MAX_ENERGY, nowSec, nowSec]
     );
     user = await getOne("SELECT * FROM users WHERE telegram_id = ?", [id]);
   }
 
-  const elapsed = Math.max(0, nowSec - user.last_energy_update);
-  const gainedEnergy = Math.floor(elapsed / ENERGY_REFILL_SECONDS);
+  const lastPassive = Number(user.last_passive_update || user.last_energy_update || nowSec);
+  const maxEnergy = getMaxEnergy(user);
 
-  if (gainedEnergy > 0 && user.energy < MAX_ENERGY) {
-    const newEnergy = Math.min(MAX_ENERGY, user.energy + gainedEnergy);
-    const usedSeconds = gainedEnergy * ENERGY_REFILL_SECONDS;
-    const nextUpdate = user.last_energy_update + usedSeconds;
+  const elapsedEnergySec = Math.max(0, nowSec - Number(user.last_energy_update || nowSec));
+  const gainedEnergy = Math.floor(elapsedEnergySec / ENERGY_REFILL_SECONDS);
+  let newEnergy = Math.min(maxEnergy, Number(user.energy ?? BASE_MAX_ENERGY));
+  let nextEnergyUpdate = Number(user.last_energy_update || nowSec);
 
+  if (gainedEnergy > 0 && newEnergy < maxEnergy) {
+    newEnergy = Math.min(maxEnergy, newEnergy + gainedEnergy);
+    nextEnergyUpdate = nextEnergyUpdate + gainedEnergy * ENERGY_REFILL_SECONDS;
+  } else if (newEnergy >= maxEnergy) {
+    nextEnergyUpdate = nowSec;
+  }
+
+  const elapsedPassiveSec = Math.max(0, nowSec - lastPassive);
+  const profitPerHour = getProfitPerHour(user);
+  const passiveEarned =
+    profitPerHour > 0 ? Math.floor((elapsedPassiveSec * profitPerHour) / 3600) : 0;
+
+  let newCoins = Number(user.coins || 0);
+  let nextPassiveUpdate = lastPassive;
+
+  if (passiveEarned > 0) {
+    newCoins += passiveEarned;
+    const usedSec = Math.floor((passiveEarned * 3600) / profitPerHour);
+    nextPassiveUpdate = lastPassive + Math.max(1, usedSec);
+  } else if (profitPerHour === 0) {
+    nextPassiveUpdate = nowSec;
+  }
+
+  if (
+    newCoins !== Number(user.coins || 0) ||
+    newEnergy !== Number(user.energy || 0) ||
+    nextEnergyUpdate !== Number(user.last_energy_update || 0) ||
+    nextPassiveUpdate !== lastPassive ||
+    firstName !== user.first_name
+  ) {
     await runQuery(
-      `UPDATE users SET energy = ?, last_energy_update = ?, first_name = ?
+      `UPDATE users
+       SET coins = ?, energy = ?, last_energy_update = ?, last_passive_update = ?, first_name = ?
        WHERE telegram_id = ?`,
-      [newEnergy, nextUpdate, firstName, id]
+      [newCoins, newEnergy, nextEnergyUpdate, nextPassiveUpdate, firstName, id]
     );
+    user.coins = newCoins;
     user.energy = newEnergy;
-    user.last_energy_update = nextUpdate;
-  } else if (user.energy >= MAX_ENERGY) {
-    await runQuery(
-      `UPDATE users SET last_energy_update = ?, first_name = ? WHERE telegram_id = ?`,
-      [nowSec, firstName, id]
-    );
-    user.last_energy_update = nowSec;
+    user.last_energy_update = nextEnergyUpdate;
+    user.last_passive_update = nextPassiveUpdate;
+    user.first_name = firstName;
   }
 
   return user;
@@ -175,13 +249,57 @@ async function authUser(req, res, next) {
 }
 
 function formatUserPayload(user) {
+  const maxEnergy = getMaxEnergy(user);
+  const tapPower = getTapPower(user);
+  const profitPerHour = getProfitPerHour(user);
+  const level = getOverallLevel(user);
+  const costs = getUpgradeCosts(user);
+  const today = new Date().toISOString().slice(0, 10);
+
   return {
     firstName: user.first_name,
     coins: user.coins,
     balance: user.coins,
     energy: user.energy,
-    maxEnergy: MAX_ENERGY,
-    channelClaimed: Boolean(user.channel_claimed)
+    maxEnergy,
+    tapPower,
+    profitPerHour,
+    level,
+    tapLevel: user.tap_level || 1,
+    energyLevel: user.energy_level || 1,
+    rigLevel: user.rig_level || 1,
+    upgrades: costs,
+    dailyClaimed: user.last_daily_date === today,
+    channelClaimed: Boolean(user.channel_claimed),
+    extraTaskClaimed: Boolean(user.extra_task_claimed),
+    milestoneClaimed: Boolean(user.milestone_claimed),
+    milestoneTarget: MILESTONE_TARGET_COINS,
+    tasks: [
+      {
+        id: "daily",
+        title: "Daily Check-in Bonus",
+        reward: DAILY_BONUS_COINS,
+        claimed: user.last_daily_date === today
+      },
+      {
+        id: "channel",
+        title: `Join ${SPONSOR_CHANNEL}`,
+        reward: CHANNEL_TASK_COINS,
+        claimed: Boolean(user.channel_claimed)
+      },
+      {
+        id: "extra",
+        title: "Partner Channel / Community Task",
+        reward: EXTRA_TASK_COINS,
+        claimed: Boolean(user.extra_task_claimed)
+      },
+      {
+        id: "milestone",
+        title: `Reach ${MILESTONE_TARGET_COINS} Coins`,
+        reward: MILESTONE_TASK_COINS,
+        claimed: Boolean(user.milestone_claimed)
+      }
+    ]
   };
 }
 
@@ -210,7 +328,7 @@ app.post("/api/tap", authUser, async (req, res) => {
     const nowMs = Date.now();
     const user = await getOrSyncUser(req.tgUser);
 
-    if (nowMs - user.last_tap_at < 120) {
+    if (nowMs - user.last_tap_at < 100) {
       return res.status(429).json({
         ok: false,
         message: "Too fast! Slow down tapping.",
@@ -221,16 +339,15 @@ app.post("/api/tap", authUser, async (req, res) => {
     if (user.energy <= 0) {
       return res.status(400).json({
         ok: false,
-        message: "Energy khatam ho gayi hai. Thodi der baad try karein.",
+        message: "Energy khatam ho gayi hai. Refill ka wait karein ya upgrade lein.",
         ...formatUserPayload(user),
         user: formatUserPayload(user)
       });
     }
 
-    const tapsCount = Math.max(1, Math.min(5, Number(req.body?.taps) || 1));
-    const actualTaps = Math.min(tapsCount, user.energy);
-    const newCoins = user.coins + actualTaps;
-    const newEnergy = user.energy - actualTaps;
+    const tapPower = getTapPower(user);
+    const newCoins = user.coins + tapPower;
+    const newEnergy = Math.max(0, user.energy - 1);
 
     await runQuery(
       `UPDATE users SET coins = ?, energy = ?, last_tap_at = ?
@@ -240,6 +357,7 @@ app.post("/api/tap", authUser, async (req, res) => {
 
     user.coins = newCoins;
     user.energy = newEnergy;
+    user.last_tap_at = nowMs;
 
     res.json({
       ok: true,
@@ -248,6 +366,68 @@ app.post("/api/tap", authUser, async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ ok: false, message: "Tap failed" });
+  }
+});
+
+app.post("/api/upgrade", authUser, async (req, res) => {
+  try {
+    const type = String(req.body?.type || "").toLowerCase();
+    const user = await getOrSyncUser(req.tgUser);
+    const costs = getUpgradeCosts(user);
+
+    let fieldLevel = "";
+    let nextLevel = 1;
+    let cost = 0;
+    let label = "";
+
+    if (type === "tap") {
+      fieldLevel = "tap_level";
+      nextLevel = (user.tap_level || 1) + 1;
+      cost = costs.tapCost;
+      label = "Tap Boost";
+    } else if (type === "energy") {
+      fieldLevel = "energy_level";
+      nextLevel = (user.energy_level || 1) + 1;
+      cost = costs.energyCost;
+      label = "Max Energy";
+    } else if (type === "rig" || type === "profit" || type === "per_hour") {
+      fieldLevel = "rig_level";
+      nextLevel = (user.rig_level || 1) + 1;
+      cost = costs.rigCost;
+      label = "Mining Rig (+120/hr)";
+    } else {
+      return res.status(400).json({ ok: false, message: "Invalid upgrade type" });
+    }
+
+    if (user.coins < cost) {
+      return res.status(400).json({
+        ok: false,
+        message: `${label} ke liye ${cost} coins chahiye.`
+      });
+    }
+
+    const newCoins = user.coins - cost;
+    const extraEnergy = type === "energy" ? 50 : 0;
+    const newEnergy = Math.min(getMaxEnergy({ ...user, [fieldLevel]: nextLevel }), user.energy + extraEnergy);
+
+    await runQuery(
+      `UPDATE users SET coins = ?, energy = ?, ${fieldLevel} = ?
+       WHERE telegram_id = ?`,
+      [newCoins, newEnergy, nextLevel, user.telegram_id]
+    );
+
+    user.coins = newCoins;
+    user.energy = newEnergy;
+    user[fieldLevel] = nextLevel;
+
+    res.json({
+      ok: true,
+      message: `${label} Level ${nextLevel} unlock ho gaya!`,
+      ...formatUserPayload(user),
+      user: formatUserPayload(user)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Upgrade failed" });
   }
 });
 
@@ -263,15 +443,18 @@ app.post("/api/daily-bonus", authUser, async (req, res) => {
       });
     }
 
+    const maxEnergy = getMaxEnergy(user);
     const newCoins = user.coins + DAILY_BONUS_COINS;
+
     await runQuery(
       `UPDATE users SET coins = ?, energy = ?, last_daily_date = ?
        WHERE telegram_id = ?`,
-      [newCoins, MAX_ENERGY, today, user.telegram_id]
+      [newCoins, maxEnergy, today, user.telegram_id]
     );
 
     user.coins = newCoins;
-    user.energy = MAX_ENERGY;
+    user.energy = maxEnergy;
+    user.last_daily_date = today;
 
     res.json({
       ok: true,
@@ -284,6 +467,23 @@ app.post("/api/daily-bonus", authUser, async (req, res) => {
   }
 });
 
+async function verifyChannelMembership(channelUsername, telegramId) {
+  if (!BOT_TOKEN) return { ok: false, error: "BOT_TOKEN set nahi hai." };
+
+  const apiUrl = `https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(
+    channelUsername
+  )}&user_id=${encodeURIComponent(telegramId)}`;
+
+  const tgRes = await fetch(apiUrl);
+  const tgData = await tgRes.json();
+  const status = tgData?.result?.status;
+  const validStatuses = ["member", "administrator", "creator"];
+
+  return {
+    ok: Boolean(tgData.ok && validStatuses.includes(status))
+  };
+}
+
 async function handleVerifyChannel(req, res) {
   try {
     const user = await getOrSyncUser(req.tgUser);
@@ -295,24 +495,11 @@ async function handleVerifyChannel(req, res) {
     }
 
     const targetChannel = req.body?.channel || SPONSOR_CHANNEL;
-
-    if (!BOT_TOKEN) {
-      return res.status(500).json({
-        ok: false,
-        message: "BOT_TOKEN set nahi hai."
-      });
+    const check = await verifyChannelMembership(targetChannel, user.telegram_id);
+    if (check.error) {
+      return res.status(500).json({ ok: false, message: check.error });
     }
-
-    const apiUrl = `https://api.telegram.org/bot${BOT_TOKEN}/getChatMember?chat_id=${encodeURIComponent(
-      targetChannel
-    )}&user_id=${encodeURIComponent(user.telegram_id)}`;
-
-    const tgRes = await fetch(apiUrl);
-    const tgData = await tgRes.json();
-    const status = tgData?.result?.status;
-
-    const validStatuses = ["member", "administrator", "creator"];
-    if (!tgData.ok || !validStatuses.includes(status)) {
+    if (!check.ok) {
       return res.status(400).json({
         ok: false,
         message: "Pehle sponsor channel join karein, phir dobara Verify karein."
@@ -342,6 +529,81 @@ async function handleVerifyChannel(req, res) {
 
 app.post("/api/verify-channel", authUser, handleVerifyChannel);
 app.post("/api/tasks/verify-channel", authUser, handleVerifyChannel);
+
+app.post("/api/tasks/extra", authUser, async (req, res) => {
+  try {
+    const user = await getOrSyncUser(req.tgUser);
+    if (user.extra_task_claimed) {
+      return res.status(400).json({
+        ok: false,
+        message: "Extra task pehle hi claim ho chuka hai."
+      });
+    }
+
+    const check = await verifyChannelMembership(EXTRA_CHANNEL, user.telegram_id);
+    if (!check.ok) {
+      return res.status(400).json({
+        ok: false,
+        message: "Pehle channel join karein, phir task claim karein."
+      });
+    }
+
+    const newCoins = user.coins + EXTRA_TASK_COINS;
+    await runQuery(
+      `UPDATE users SET coins = ?, extra_task_claimed = 1 WHERE telegram_id = ?`,
+      [newCoins, user.telegram_id]
+    );
+
+    user.coins = newCoins;
+    user.extra_task_claimed = 1;
+
+    res.json({
+      ok: true,
+      message: `Extra task complete! +${EXTRA_TASK_COINS} Coins mile.`,
+      ...formatUserPayload(user),
+      user: formatUserPayload(user)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Extra task error" });
+  }
+});
+
+app.post("/api/tasks/milestone", authUser, async (req, res) => {
+  try {
+    const user = await getOrSyncUser(req.tgUser);
+    if (user.milestone_claimed) {
+      return res.status(400).json({
+        ok: false,
+        message: "Milestone bonus pehle hi claim ho chuka hai."
+      });
+    }
+
+    if (user.coins < MILESTONE_TARGET_COINS) {
+      return res.status(400).json({
+        ok: false,
+        message: `Is task ke liye kam se kam ${MILESTONE_TARGET_COINS} coins chahiye.`
+      });
+    }
+
+    const newCoins = user.coins + MILESTONE_TASK_COINS;
+    await runQuery(
+      `UPDATE users SET coins = ?, milestone_claimed = 1 WHERE telegram_id = ?`,
+      [newCoins, user.telegram_id]
+    );
+
+    user.coins = newCoins;
+    user.milestone_claimed = 1;
+
+    res.json({
+      ok: true,
+      message: `Milestone unlocked! +${MILESTONE_TASK_COINS} Coins mile.`,
+      ...formatUserPayload(user),
+      user: formatUserPayload(user)
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: "Milestone error" });
+  }
+});
 
 app.post("/api/withdraw", authUser, async (req, res) => {
   try {
